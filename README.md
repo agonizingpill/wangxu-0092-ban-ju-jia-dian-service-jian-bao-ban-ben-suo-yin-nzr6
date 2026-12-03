@@ -27,7 +27,8 @@ curl http://127.0.0.1:18391/health
 |---|---|---|
 | viewer | `viewer-wangxu-demo` | 查看机型与简报目录、发布历史和在线检索 |
 | operator | `operator-wangxu-demo` | 追踪修订、登记更正、选定快照、查覆盖缺口和试搜 |
-| admin | `admin-wangxu-demo` | 审批发布、登记新型号或简报系列，也可执行编辑操作 |
+| operator2 | `operator2-wangxu-demo` | 与 operator 平行的第二坐席，用于双人标注评测用例 |
+| admin | `admin-wangxu-demo` | 审批发布、登记新型号或简报系列、裁定标注分歧，也可执行编辑操作 |
 
 使用 `POST /auth/login`，JSON 正文为 `{"username":"viewer","password":"viewer-wangxu-demo"}`，后续请求携带返回的 `access_token` 作为 Bearer JWT。登录后，可从 `GET /openapi.json` 查看 API 参数和类型。
 
@@ -46,3 +47,11 @@ curl http://127.0.0.1:18391/health
 标题与正文先做 NFKC 归一并折叠大小写，汉字取一元和相邻二元词项，英文和料号取连续字母数字。Worker 将每个快照的文档长度与词频写入 PostgreSQL。BM25 在同机型快照文档上计算 (k_1=1.2, b=0.75)，使用 `log(1 + (N - df + 0.5) / (df + 0.5))` 作为逆文档频率。序列号适用性作为硬条件，同分按简报代码排序。快照内容经同步去序后生成 SHA-256，修订组合一致时指纹可复验。无可分词文本或序列号越界会返回 422。
 
 索引状态 `queued / built / active / retired` 定义在 `020_index_snapshots.sql` 和 `domain/contracts.py`，构建、发布及读权限分别由 `indexing.py`、`publishing.py` 和 `snapshots.py` 使用。账号角色 `admin / operator / viewer` 定义在 `001_core.sql`，授权集中在 `core/access.py`，各 API 声明允许的角色。快照带 `base_snapshot_id`，现用快照已变化时要以现用版本为基线重新提交。新登记的必配系列从下一次发布覆盖审查开始纳入。
+
+## 索引评测
+
+`GET/POST /evaluations/cases` 维护带机型、序列号和问法的评测用例。两名坐席（`operator` 与 `operator2`）各自调用 `POST /evaluations/cases/{id}/annotations` 提交标注；标注全部保留在 `evaluation_annotations`，同一坐席对同一用例可重复提交以更正。第二条标注与第一条一致时用例自动定案，`decision_source=agreement`；不一致则置为 `escalated`，由 `admin` 调用 `POST /evaluations/cases/{id}/adjudication` 裁定，`decision_source=adjudication`。标注先落库后结算，主管裁定前后两条标注都保留。
+
+`POST /evaluations/runs` 选定两个已构建快照（基准与候选），入队 `evaluate_bulletin_index`。Worker 在“接单”时冻结用例集合：只纳入接单时刻已定案的用例，接单后才定案的用例留给下一次运行。逐例计算正确简报在两份快照中的名次并各自提交，因此中断后续跑只补没算完的用例，已完成用例不重复计。基准在前三、候选跌出前三（含未命中）记为退步，结果按简报系列写入 `evaluation_regressions`，返回 `baseline_rank / candidate_rank` 及“第 N 名 / 未命中”文字。`POST /evaluations/runs/{id}/retry` 可重排退步或中断的运行；已完成的用例保留，只重跑 pending 的。`GET /evaluations/runs/{id}` 给出用例逐条名次和退步清单。
+
+Worker 以 `running` 状态执行任务：启动时把崩溃遗留的 `running` 作业重新排回 `queued`，评测逐例提交，续跑不会重复记为退步；任务失败时对应 `evaluation_runs` 置为 `failed`。

@@ -23,6 +23,31 @@ def publish_heartbeat():
         stop.wait(3)
 
 
+def recover_interrupted():
+    """Requeue jobs a crash left running so a restarted worker can finish them.
+
+    Evaluation commits one case at a time, so a resumed run only redoes the cases
+    still pending and never re-counts a regression that was already recorded.
+    """
+    with transaction() as conn:
+        for row in conn.execute("SELECT id FROM jobs WHERE status='running'").fetchall():
+            conn.execute("UPDATE jobs SET status='queued' WHERE id=%s", (row["id"],))
+            log.warning("Requeued interrupted job %s", row["id"])
+
+
+def fail_job(job, error):
+    with transaction() as conn:
+        conn.execute(
+            "UPDATE jobs SET status='failed', error=%s, completed_at=now() WHERE id=%s",
+            (error, job["id"]),
+        )
+        if job["kind"] == "evaluate_bulletin_index":
+            conn.execute(
+                "UPDATE evaluation_runs SET status='failed', error=%s WHERE id=%s",
+                (error, job["payload"]["run_id"]),
+            )
+
+
 def perform_one() -> bool:
     with transaction() as conn:
         job = conn.execute(
@@ -31,26 +56,39 @@ def perform_one() -> bool:
         ).fetchone()
         if job is None:
             return False
+        conn.execute("UPDATE jobs SET status='running' WHERE id=%s", (job["id"],))
+        conn.commit()
 
-        try:
-            with conn.transaction():
-                result = Jsonb(run(conn, job["kind"], job["payload"]))
+    try:
+        if job["kind"] == "evaluate_bulletin_index":
+            # Evaluation commits each case on its own; mark success afterwards.
+            with transaction() as conn:
+                result = run(conn, job["kind"], job["payload"])
+                conn.commit()
+            succeed(job["id"], result)
+        else:
+            # Build jobs stay atomic: build and job success share one transaction.
+            with transaction() as conn:
+                result = run(conn, job["kind"], job["payload"])
                 conn.execute(
                     "UPDATE jobs SET status='succeeded', result=%s, completed_at=now() WHERE id=%s",
-                    (result, job["id"]),
+                    (Jsonb(result), job["id"]),
                 )
-        except DomainError as exc:
-            conn.execute(
-                "UPDATE jobs SET status='failed', error=%s, completed_at=now() WHERE id=%s",
-                (exc.detail, job["id"]),
-            )
-        except Exception:
-            log.exception("Job %s failed", job["id"])
-            conn.execute(
-                "UPDATE jobs SET status='failed', error='Internal calculation error', completed_at=now() WHERE id=%s",
-                (job["id"],),
-            )
         return True
+    except DomainError as exc:
+        fail_job(job, exc.detail)
+    except Exception:
+        log.exception("Job %s failed", job["id"])
+        fail_job(job, "Internal calculation error")
+    return True
+
+
+def succeed(job_id, result):
+    with transaction() as conn:
+        conn.execute(
+            "UPDATE jobs SET status='succeeded', result=%s, completed_at=now() WHERE id=%s",
+            (Jsonb(result), job_id),
+        )
 
 
 def main():
@@ -59,6 +97,7 @@ def main():
     logging.basicConfig(level=logging.INFO)
     with transaction() as conn:
         conn.execute("SELECT 1 FROM jobs LIMIT 1")
+    recover_interrupted()
     threading.Thread(target=publish_heartbeat, daemon=True).start()
     while not stop.is_set():
         try:

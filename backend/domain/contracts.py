@@ -1,6 +1,11 @@
 from enum import StrEnum
+from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+SerialField = Annotated[int, Field(ge=1, le=2_147_483_647)]
+ModelCodeField = Annotated[str, Field(pattern=r"^[A-Z]{2}-[0-9]{2}$")]
+QueryField = Annotated[str, Field(min_length=1, max_length=100)]
 
 
 class SnapshotState(StrEnum):
